@@ -113,11 +113,35 @@ uint16_t video_output_get_h_active_pixels(void);
  */
 uint16_t video_output_get_v_active_lines(void);
 
+// ============================================================================
+// PicoGPU Fork Additions
+// ============================================================================
+
 /**
- * Reconfigure clk_hstx after sys clock has changed (e.g. genlock adjustment).
+ * Clock source selection for video_output_reconfigure_clock().
+ * PICO_HDMI_AUXSRC_CLK_SYS  — traditional path: clk_hstx derived from clk_sys.
+ * PICO_HDMI_AUXSRC_PLL_USB  — GPU path: clk_hstx sourced from pll_usb so that
+ *                              clk_sys can be fixed at 384 MHz regardless of the
+ *                              display timing (spec §2.1 / §10).
+ */
+typedef enum {
+    PICO_HDMI_AUXSRC_CLK_SYS = 0, /**< CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLK_SYS */
+    PICO_HDMI_AUXSRC_PLL_USB = 1, /**< CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB */
+} pico_hdmi_hstx_auxsrc_t;
+
+/**
+ * Reconfigure clk_hstx after a clock source or frequency change.
+ *
+ * @param auxsrc  Clock source to use for clk_hstx:
+ *                - PICO_HDMI_AUXSRC_CLK_SYS: derive from clk_sys (traditional).
+ *                - PICO_HDMI_AUXSRC_PLL_USB: derive from pll_usb (GPU mode).
+ *                  The caller is responsible for retuning pll_usb before calling
+ *                  this function.  The function reads clock_get_hz(clk_usb) to
+ *                  discover the current pll_usb output frequency.
+ *
  * Must be called from Core 1, or before video_output_core1_run().
  */
-void video_output_reconfigure_clock(void);
+void video_output_reconfigure_clock(pico_hdmi_hstx_auxsrc_t auxsrc);
 
 /**
  * Recalculate ACR CTS/N values for a new pixel clock frequency.
@@ -143,5 +167,68 @@ int video_output_get_vblank_htrim_px(void);    // current applied (clamped) trim
 // Perf probe: returns and re-arms the windowed minimum HSTX FIFO level and
 // the maximum inter-IRQ gap (us) observed since the previous call.
 void video_output_perf_probe_read(uint32_t *fifo_min, uint32_t *irq_gap_max_us);
+
+// ============================================================================
+// PicoGPU Fork: Stop / Start (UNINITIALIZED state support — spec §10 / §3.5)
+// ============================================================================
+
+/**
+ * Volatile flag set to true at the end of apply_mode() on Core 1.
+ * Core 0 (display_rp2350.c) clears this before requesting a mode switch
+ * via video_output_set_mode(), then polls until it becomes true again.
+ * Not cleared by apply_mode() itself — the polling side owns the reset.
+ */
+extern volatile bool g_mode_switch_complete;
+
+/**
+ * Stop all video output and silence the DVI differential pairs.
+ *
+ * - Disables DMA_IRQ_0.
+ * - Aborts both HSTX DMA channels (DMACH_PING and DMACH_PONG).
+ * - Disables the HSTX peripheral (CSR EN bit cleared).
+ * - Disconnects all HSTX GPIO pins (GPIO_FUNC_NULL) so no signal reaches
+ *   the DVI connector — monitor will lose sync and display "no signal".
+ *
+ * Safe to call from Core 0 while Core 1 is running its main loop.
+ * The Core 1 loop checks an internal stopped flag and skips all processing
+ * (mode switches, background task) while stopped.
+ *
+ * Corresponds to the UNINITIALIZED / SOFT_RESET "no signal" state (spec §3.5 §10).
+ */
+void video_output_stop(void);
+
+/**
+ * Restart video output after video_output_stop().
+ *
+ * - Reconnects HSTX GPIO pins (HSTX function, fast slew, 12 mA drive).
+ * - Re-enables the HSTX peripheral.
+ * - Reconfigures and restarts the DMA ping-pong chain from frame start.
+ * - Re-enables DMA_IRQ_0.
+ *
+ * The caller (display_rp2350.c) must have already called video_output_set_mode()
+ * and waited for g_mode_switch_complete before calling video_output_start(),
+ * OR must call video_output_set_mode() immediately after so the Core 1 loop
+ * applies the new mode on its next wake.
+ *
+ * Safe to call from Core 0.
+ */
+void video_output_start(void);
+
+/**
+ * Safely update the HSTX pixel format expand registers (Core 0 callable).
+ *
+ * Temporarily disables DMA_IRQ_0, writes both HSTX expand registers, then
+ * re-enables the IRQ.  The register update takes effect on the next TMDS
+ * command word the expander processes (typically within one scanline).
+ *
+ * Used by the GPU firmware's SET_PIXEL_FORMAT command handler (spec §5.2 §3.7).
+ * The register value pairs for each format are defined in pixel_formats.h.
+ *
+ * @param expand_tmds   Value for hstx_ctrl_hw->expand_tmds
+ *                      (use HSTX_EXPAND_TMDS_* constants from pixel_formats.h)
+ * @param expand_shift  Value for hstx_ctrl_hw->expand_shift
+ *                      (use HSTX_EXPAND_SHIFT_* constants from pixel_formats.h)
+ */
+void video_output_set_pixel_format(uint32_t expand_tmds, uint32_t expand_shift);
 
 #endif // VIDEO_OUTPUT_RT_H
