@@ -1085,9 +1085,18 @@ static inline void __scratch_x("") video_output_handle_active_data(dma_channel_h
 #else
     ch->read_addr = (uintptr_t)line_buffer;
 #endif
-    // 32-bit mode: h_active/2 words of pre-expanded pixel pairs. Native
-    // 16-bit mode: the same count as halfword transfers, bus-replicated.
-    ch->transfer_count = (rt_h_active_pixels * sizeof(uint16_t)) / sizeof(uint32_t);
+    // Calculate shifts dynamically based on current expand_shift register configuration.
+    // Avoid dynamic division since calling __aeabi_uidiv in flash from Scratch RAM causes blockages/deadlocks.
+    uint32_t shifts = (hstx_ctrl_hw->expand_shift & HSTX_CTRL_EXPAND_SHIFT_ENC_N_SHIFTS_BITS) >> HSTX_CTRL_EXPAND_SHIFT_ENC_N_SHIFTS_LSB;
+    uint32_t transfer_cnt = rt_h_active_pixels >> 1; // Default to shifts = 2 (16bpp)
+    if (shifts == 4) {
+        transfer_cnt = rt_h_active_pixels >> 2; // shifts = 4 (8bpp)
+    } else if (shifts == 8) {
+        transfer_cnt = rt_h_active_pixels >> 3; // shifts = 8 (4bpp)
+    } else if (shifts == 1) {
+        transfer_cnt = rt_h_active_pixels;     // shifts = 1 (24bpp)
+    }
+    ch->transfer_count = transfer_cnt;
 }
 
 // ============================================================================
@@ -1180,7 +1189,7 @@ static uint32_t get_acr_n(uint32_t sample_rate)
 static void get_acr_params(uint32_t sample_rate, uint32_t *n, uint32_t *cts)
 {
     *n = get_acr_n(sample_rate);
-    uint32_t pixel_clock = clock_get_hz(clk_sys) / ((uint32_t)video_output_active_mode->hstx_clk_div *
+    uint32_t pixel_clock = clock_get_hz(clk_hstx) / ((uint32_t)video_output_active_mode->hstx_clk_div *
                                                     video_output_active_mode->hstx_csr_clkdiv);
     *cts = (uint32_t)(((uint64_t)pixel_clock * *n) / (128ULL * sample_rate));
 }
@@ -1193,7 +1202,7 @@ static void configure_audio_packets(uint32_t sample_rate)
     // The default set_sample_rate() assumes exactly 60 Hz, which is wrong
     // for 240p (60.114 Hz). Derive from actual timing instead:
     //   samples_per_line = sample_rate * h_total_pixels / pixel_clock
-    uint32_t pixel_clock_hz = clock_get_hz(clk_sys) / ((uint32_t)video_output_active_mode->hstx_clk_div *
+    uint32_t pixel_clock_hz = clock_get_hz(clk_hstx) / ((uint32_t)video_output_active_mode->hstx_clk_div *
                                                        video_output_active_mode->hstx_csr_clkdiv);
     uint32_t h_total = video_output_active_mode->h_total_pixels;
     uint32_t spl_fp = (uint32_t)(((uint64_t)sample_rate * h_total << 16) / pixel_clock_hz);
@@ -1348,11 +1357,20 @@ void video_output_init(uint16_t width, uint16_t height)
 
     build_all_command_lists(initial_mode);
 
-    // Configure clk_hstx
     uint32_t sys_freq = clock_get_hz(clk_sys);
-    clock_configure_int_divider(clk_hstx,
-                                0, // No glitchless mux
-                                CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLK_SYS, sys_freq, initial_mode->hstx_clk_div);
+    uint32_t auxsrc = (clocks_hw->clk[clk_hstx].ctrl & CLOCKS_CLK_HSTX_CTRL_AUXSRC_BITS) >> CLOCKS_CLK_HSTX_CTRL_AUXSRC_LSB;
+    if (auxsrc == CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB) {
+        uint32_t pll_usb_freq = clock_get_hz(clk_hstx);
+        clock_configure(clk_hstx,
+                        0,
+                        CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,
+                        pll_usb_freq,
+                        pll_usb_freq / initial_mode->hstx_clk_div);
+    } else {
+        clock_configure_int_divider(clk_hstx,
+                                    0, // No glitchless mux
+                                    CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLK_SYS, sys_freq, initial_mode->hstx_clk_div);
+    }
 
     // Claim DMA channels for HSTX (channels 0 and 1)
     dma_channel_claim(DMACH_PING);
@@ -1393,13 +1411,18 @@ void video_output_set_vsync_callback(video_output_vsync_cb_t cb)
 void video_output_core1_run(void)
 {
     // HSTX Hardware Setup
-    hstx_ctrl_hw->expand_tmds = 4 << HSTX_CTRL_EXPAND_TMDS_L2_NBITS_LSB | 8 << HSTX_CTRL_EXPAND_TMDS_L2_ROT_LSB |
-                                5 << HSTX_CTRL_EXPAND_TMDS_L1_NBITS_LSB | 3 << HSTX_CTRL_EXPAND_TMDS_L1_ROT_LSB |
-                                4 << HSTX_CTRL_EXPAND_TMDS_L0_NBITS_LSB | 29 << HSTX_CTRL_EXPAND_TMDS_L0_ROT_LSB;
+    // Only write defaults if registers have not been pre-configured by Core 0
+    if (hstx_ctrl_hw->expand_tmds == 0) {
+        hstx_ctrl_hw->expand_tmds = 4 << HSTX_CTRL_EXPAND_TMDS_L2_NBITS_LSB | 8 << HSTX_CTRL_EXPAND_TMDS_L2_ROT_LSB |
+                                    5 << HSTX_CTRL_EXPAND_TMDS_L1_NBITS_LSB | 3 << HSTX_CTRL_EXPAND_TMDS_L1_ROT_LSB |
+                                    4 << HSTX_CTRL_EXPAND_TMDS_L0_NBITS_LSB | 29 << HSTX_CTRL_EXPAND_TMDS_L0_ROT_LSB;
+    }
 
-    hstx_ctrl_hw->expand_shift =
-        2 << HSTX_CTRL_EXPAND_SHIFT_ENC_N_SHIFTS_LSB | 16 << HSTX_CTRL_EXPAND_SHIFT_ENC_SHIFT_LSB |
-        1 << HSTX_CTRL_EXPAND_SHIFT_RAW_N_SHIFTS_LSB | 0 << HSTX_CTRL_EXPAND_SHIFT_RAW_SHIFT_LSB;
+    if (hstx_ctrl_hw->expand_shift == 0x01000100) {
+        hstx_ctrl_hw->expand_shift =
+            2 << HSTX_CTRL_EXPAND_SHIFT_ENC_N_SHIFTS_LSB | 16 << HSTX_CTRL_EXPAND_SHIFT_ENC_SHIFT_LSB |
+            1 << HSTX_CTRL_EXPAND_SHIFT_RAW_N_SHIFTS_LSB | 0 << HSTX_CTRL_EXPAND_SHIFT_RAW_SHIFT_LSB;
+    }
 
     hstx_ctrl_hw->csr = 0;
     hstx_ctrl_hw->csr = HSTX_CTRL_CSR_EXPAND_EN_BITS |
@@ -1651,11 +1674,15 @@ void video_output_start(void)
 
 void video_output_set_pixel_format(uint32_t expand_tmds, uint32_t expand_shift)
 {
-    // Temporarily disable the DMA IRQ to avoid a race where the expand
-    // registers are read mid-update by the HSTX expander on a TMDS command
-    // boundary.  The IRQ latency is <1 us; this window is safe.
-    irq_set_enabled(DMA_IRQ_0, false);
+    // Only disable/enable the IRQ if it is actually enabled on the calling core,
+    // preventing Core 0 from enabling it and jumping to an unhandled exception vector.
+    bool enabled = irq_is_enabled(DMA_IRQ_0);
+    if (enabled) {
+        irq_set_enabled(DMA_IRQ_0, false);
+    }
     hstx_ctrl_hw->expand_tmds  = expand_tmds;
     hstx_ctrl_hw->expand_shift = expand_shift;
-    irq_set_enabled(DMA_IRQ_0, true);
+    if (enabled) {
+        irq_set_enabled(DMA_IRQ_0, true);
+    }
 }
