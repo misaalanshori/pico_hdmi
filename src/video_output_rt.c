@@ -364,8 +364,8 @@ void video_output_force_resync(void)
 {
     video_output_request_resync();
 }
-volatile uint32_t video_output_resync_count;
 #endif // PICO_HDMI_PRECOMPOSED_ACTIVE_LINES
+volatile uint32_t video_output_resync_count;
 
 static inline bool data_island_hsync_active(void)
 {
@@ -530,8 +530,8 @@ static void hstx_resync(void)
         dma_hw->ch[DMACH_PING].al1_ctrl = dma_ctrl32[DMACH_PING];
         dma_hw->ch[DMACH_PONG].al1_ctrl = dma_ctrl32[DMACH_PONG];
     }
-    video_output_resync_count++;
 #endif
+    video_output_resync_count++;
     ch_ping->read_addr = (uintptr_t)vblank_line_vsync_off;
     ch_ping->transfer_count = 9;
 
