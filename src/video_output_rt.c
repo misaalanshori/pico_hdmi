@@ -1666,6 +1666,7 @@ static inline void __scratch_x("") video_output_handle_vsync(dma_channel_hw_t *c
     }
 }
 
+#if PICO_HDMI_ACTIVE_LINE_DOUBLE_BUFFER
 // Resolves db_active_read_ptr for video_output_handle_active_start() below.
 // Pulled out of that __scratch_x function into __scratch_y, matching
 // db_fill_arm_fire's precedent further down: SCRATCH_X is shared with the
@@ -1705,6 +1706,7 @@ static void __attribute__((noinline, noclone)) __scratch_y("")
                              ? db_dim_buffers[db_front_idx]
                              : db_buffers[db_front_idx];
 }
+#endif
 
 static inline void __scratch_x("")
     video_output_handle_active_start(dma_channel_hw_t *ch, uint32_t v_scanline, uint32_t active_line, bool dma_pong)
@@ -2865,8 +2867,12 @@ void video_output_set_pixel_format(uint32_t expand_tmds, uint32_t expand_shift)
 // which is fine for a live OSD control.
 void video_output_set_scanline_level(uint8_t level)
 {
+#if PICO_HDMI_ACTIVE_LINE_DOUBLE_BUFFER
     if (level > 4U) {
         level = 4U;
     }
     g_scanline_level = level;
+#else
+    (void)level;
+#endif
 }
