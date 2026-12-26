@@ -380,16 +380,15 @@ static inline bool data_island_hsync_active(void)
 static volatile const video_mode_t *pending_mode = NULL;
 static volatile bool resync_requested = false;
 
-// PicoGPU fork: mode-switch completion flag (spec §4.3 item 2).
-// Set by apply_mode() at the end of the mode-switch sequence on Core 1.
-// Core 0 (display_rp2350.c) clears this before requesting a switch via
-// video_output_set_mode(), then polls until it becomes true again.
-volatile bool g_mode_switch_complete = false;
-
-// PicoGPU fork: stop/start state flag (spec §4.3 item 1 / spec §10 / §3.5).
-// Set by video_output_stop() from Core 0; cleared by video_output_start().
-// Core 1 main loop spins on tight_loop_contents() while this is true.
-static volatile bool video_output_stopped = false;
+// Pixel format of the active lines, see video_output_set_pixel_format().
+// Packed RGB565 unless the application selects another one.
+static uint32_t pixel_expand_tmds = 4 << HSTX_CTRL_EXPAND_TMDS_L2_NBITS_LSB | 8 << HSTX_CTRL_EXPAND_TMDS_L2_ROT_LSB |
+                                    5 << HSTX_CTRL_EXPAND_TMDS_L1_NBITS_LSB | 3 << HSTX_CTRL_EXPAND_TMDS_L1_ROT_LSB |
+                                    4 << HSTX_CTRL_EXPAND_TMDS_L0_NBITS_LSB | 29 << HSTX_CTRL_EXPAND_TMDS_L0_ROT_LSB;
+static uint32_t pixel_expand_shift =
+    2 << HSTX_CTRL_EXPAND_SHIFT_ENC_N_SHIFTS_LSB | 16 << HSTX_CTRL_EXPAND_SHIFT_ENC_SHIFT_LSB |
+    1 << HSTX_CTRL_EXPAND_SHIFT_RAW_N_SHIFTS_LSB | 0 << HSTX_CTRL_EXPAND_SHIFT_RAW_SHIFT_LSB;
+static uint8_t pixels_per_transfer_log2 = 1;
 
 #define DMACH_PING 0
 #define DMACH_PONG 1
@@ -548,17 +547,9 @@ static void hstx_resync(void)
     while (dma_channel_is_busy(DMACH_PING))
         tight_loop_contents();
 
-    // 10. Reconnect GPIO — TV sees valid TMDS immediately.
-    // IMPORTANT: set slew rate and drive strength here, not just function.
-    // gpio_set_function() resets pad control registers to defaults (4 mA, slow
-    // slew), so we must re-apply the TMDS-required settings every time we
-    // reconnect. Mirrors what video_output_core1_run() and video_output_start()
-    // already do; without this, the TMDS signal is marginal after any resync.
-    for (int i = PIN_HSTX_CLK; i <= PIN_HSTX_D2 + 1; ++i) {
+    // 10. Reconnect GPIO — TV sees valid TMDS immediately
+    for (int i = PIN_HSTX_CLK; i <= PIN_HSTX_D2 + 1; ++i)
         gpio_set_function(i, 0);
-        gpio_set_slew_rate(i, GPIO_SLEW_RATE_FAST);
-        gpio_set_drive_strength(i, GPIO_DRIVE_STRENGTH_12MA);
-    }
 }
 
 // ============================================================================
@@ -1093,18 +1084,10 @@ static inline void __scratch_x("") video_output_handle_active_data(dma_channel_h
 #else
     ch->read_addr = (uintptr_t)line_buffer;
 #endif
-    // Calculate shifts dynamically based on current expand_shift register configuration.
-    // Avoid dynamic division since calling __aeabi_uidiv in flash from Scratch RAM causes blockages/deadlocks.
-    uint32_t shifts = (hstx_ctrl_hw->expand_shift & HSTX_CTRL_EXPAND_SHIFT_ENC_N_SHIFTS_BITS) >> HSTX_CTRL_EXPAND_SHIFT_ENC_N_SHIFTS_LSB;
-    uint32_t transfer_cnt = rt_h_active_pixels >> 1; // Default to shifts = 2 (16bpp)
-    if (shifts == 4) {
-        transfer_cnt = rt_h_active_pixels >> 2; // shifts = 4 (8bpp)
-    } else if (shifts == 8) {
-        transfer_cnt = rt_h_active_pixels >> 3; // shifts = 8 (4bpp)
-    } else if (shifts == 1) {
-        transfer_cnt = rt_h_active_pixels;     // shifts = 1 (24bpp)
-    }
-    ch->transfer_count = transfer_cnt;
+    // 32-bit mode: h_active/2 words of pre-expanded pixel pairs. Native
+    // 16-bit mode: the same count as halfword transfers, bus-replicated.
+    // Other formats pack more or fewer pixels into a word.
+    ch->transfer_count = rt_h_active_pixels >> pixels_per_transfer_log2;
 }
 
 // ============================================================================
@@ -1197,7 +1180,7 @@ static uint32_t get_acr_n(uint32_t sample_rate)
 static void get_acr_params(uint32_t sample_rate, uint32_t *n, uint32_t *cts)
 {
     *n = get_acr_n(sample_rate);
-    uint32_t pixel_clock = clock_get_hz(clk_hstx) / ((uint32_t)video_output_active_mode->hstx_clk_div *
+    uint32_t pixel_clock = clock_get_hz(clk_sys) / ((uint32_t)video_output_active_mode->hstx_clk_div *
                                                     video_output_active_mode->hstx_csr_clkdiv);
     *cts = (uint32_t)(((uint64_t)pixel_clock * *n) / (128ULL * sample_rate));
 }
@@ -1210,7 +1193,7 @@ static void configure_audio_packets(uint32_t sample_rate)
     // The default set_sample_rate() assumes exactly 60 Hz, which is wrong
     // for 240p (60.114 Hz). Derive from actual timing instead:
     //   samples_per_line = sample_rate * h_total_pixels / pixel_clock
-    uint32_t pixel_clock_hz = clock_get_hz(clk_hstx) / ((uint32_t)video_output_active_mode->hstx_clk_div *
+    uint32_t pixel_clock_hz = clock_get_hz(clk_sys) / ((uint32_t)video_output_active_mode->hstx_clk_div *
                                                        video_output_active_mode->hstx_csr_clkdiv);
     uint32_t h_total = video_output_active_mode->h_total_pixels;
     uint32_t spl_fp = (uint32_t)(((uint64_t)sample_rate * h_total << 16) / pixel_clock_hz);
@@ -1327,10 +1310,6 @@ static void apply_mode(const video_mode_t *mode)
 
     // 8. Re-enable DMA IRQ
     irq_set_enabled(DMA_IRQ_0, true);
-
-    // PicoGPU fork (spec §4.3 item 2): signal mode-switch completion to Core 0.
-    // Core 0 polls g_mode_switch_complete after calling video_output_set_mode().
-    g_mode_switch_complete = true;
 }
 
 // ============================================================================
@@ -1365,20 +1344,11 @@ void video_output_init(uint16_t width, uint16_t height)
 
     build_all_command_lists(initial_mode);
 
+    // Configure clk_hstx
     uint32_t sys_freq = clock_get_hz(clk_sys);
-    uint32_t auxsrc = (clocks_hw->clk[clk_hstx].ctrl & CLOCKS_CLK_HSTX_CTRL_AUXSRC_BITS) >> CLOCKS_CLK_HSTX_CTRL_AUXSRC_LSB;
-    if (auxsrc == CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB) {
-        uint32_t pll_usb_freq = clock_get_hz(clk_hstx);
-        clock_configure(clk_hstx,
-                        0,
-                        CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,
-                        pll_usb_freq,
-                        pll_usb_freq / initial_mode->hstx_clk_div);
-    } else {
-        clock_configure_int_divider(clk_hstx,
-                                    0, // No glitchless mux
-                                    CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLK_SYS, sys_freq, initial_mode->hstx_clk_div);
-    }
+    clock_configure_int_divider(clk_hstx,
+                                0, // No glitchless mux
+                                CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLK_SYS, sys_freq, initial_mode->hstx_clk_div);
 
     // Claim DMA channels for HSTX (channels 0 and 1)
     dma_channel_claim(DMACH_PING);
@@ -1419,18 +1389,8 @@ void video_output_set_vsync_callback(video_output_vsync_cb_t cb)
 void video_output_core1_run(void)
 {
     // HSTX Hardware Setup
-    // Only write defaults if registers have not been pre-configured by Core 0
-    if (hstx_ctrl_hw->expand_tmds == 0) {
-        hstx_ctrl_hw->expand_tmds = 4 << HSTX_CTRL_EXPAND_TMDS_L2_NBITS_LSB | 8 << HSTX_CTRL_EXPAND_TMDS_L2_ROT_LSB |
-                                    5 << HSTX_CTRL_EXPAND_TMDS_L1_NBITS_LSB | 3 << HSTX_CTRL_EXPAND_TMDS_L1_ROT_LSB |
-                                    4 << HSTX_CTRL_EXPAND_TMDS_L0_NBITS_LSB | 29 << HSTX_CTRL_EXPAND_TMDS_L0_ROT_LSB;
-    }
-
-    if (hstx_ctrl_hw->expand_shift == 0x01000100) {
-        hstx_ctrl_hw->expand_shift =
-            2 << HSTX_CTRL_EXPAND_SHIFT_ENC_N_SHIFTS_LSB | 16 << HSTX_CTRL_EXPAND_SHIFT_ENC_SHIFT_LSB |
-            1 << HSTX_CTRL_EXPAND_SHIFT_RAW_N_SHIFTS_LSB | 0 << HSTX_CTRL_EXPAND_SHIFT_RAW_SHIFT_LSB;
-    }
+    hstx_ctrl_hw->expand_tmds = pixel_expand_tmds;
+    hstx_ctrl_hw->expand_shift = pixel_expand_shift;
 
     hstx_ctrl_hw->csr = 0;
     hstx_ctrl_hw->csr = HSTX_CTRL_CSR_EXPAND_EN_BITS |
@@ -1474,12 +1434,6 @@ void video_output_core1_run(void)
     irq_set_priority(DMA_IRQ_0, 0);
     irq_set_enabled(DMA_IRQ_0, true);
 
-    // PicoGPU fork (spec §4.2 / §4.3 item 5): Elevate DMA bus priority above
-    // CPU so HSTX DMA wins SRAM arbitration on every cycle it needs.  Without
-    // this, heavy Core 0 memory access (arena init, large blits) during active
-    // scanout causes signal jitter that can make monitors lose sync.  This line
-    // was confirmed present in the original pico_hdmi codebase and is left here
-    // to satisfy the spec requirement — no change needed.
     bus_ctrl_hw->priority = BUSCTRL_BUS_PRIORITY_DMA_W_BITS | BUSCTRL_BUS_PRIORITY_DMA_R_BITS;
     dma_channel_start(DMACH_PING);
 
@@ -1496,23 +1450,6 @@ void video_output_core1_run(void)
     }
 
     while (1) {
-        // PicoGPU fork: if video_output_stop() was called from Core 0, spin here
-        // until video_output_start() clears the flag and restarts the output.
-        // Background tasks and mode switches are not processed while stopped.
-        if (video_output_stopped) {
-            tight_loop_contents();
-            continue;
-        }
-        // Re-enable DMA_IRQ_0 on Core 1 now that we've exited the stopped spin.
-        // video_output_start() (called from Core 0) deliberately does NOT call
-        // irq_set_enabled() — Core 1 is the exclusive owner of this IRQ and must
-        // enable it on its own NVIC.  We check whether it's already enabled to
-        // handle the first-boot path (Core 1 enables it once in core1_run) vs
-        // subsequent start/stop cycles (Core 1 re-enables it here each time).
-        if (!irq_is_enabled(DMA_IRQ_0)) {
-            irq_set_enabled(DMA_IRQ_0, true);
-        }
-
         // Check for pending mode switch
         const video_mode_t *new_mode = (const video_mode_t *)pending_mode;
         if (new_mode) {
@@ -1557,26 +1494,11 @@ uint16_t video_output_get_v_active_lines(void)
     return rt_v_active_lines;
 }
 
-void video_output_reconfigure_clock(pico_hdmi_hstx_auxsrc_t auxsrc)
+void video_output_reconfigure_clock(void)
 {
-    if (auxsrc == PICO_HDMI_AUXSRC_PLL_USB) {
-        // GPU path: clk_hstx sourced from pll_usb so clk_sys can remain fixed
-        // at 384 MHz regardless of the display timing (spec §2.1).
-        // The caller (profiles.c) is responsible for retuning pll_usb before
-        // calling this function.  clock_get_hz(clk_usb) reflects pll_usb's
-        // current output frequency (pll_usb drives clk_usb in the GPU firmware).
-        uint32_t pll_usb_freq = clock_get_hz(clk_usb);
-        clock_configure(clk_hstx,
-                        0, // No glitchless mux
-                        CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,
-                        pll_usb_freq,
-                        pll_usb_freq / video_output_active_mode->hstx_clk_div);
-    } else {
-        // Traditional path: clk_hstx derived from clk_sys (genlock / non-GPU use).
-        uint32_t sys_freq = clock_get_hz(clk_sys);
-        clock_configure_int_divider(clk_hstx, 0, CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLK_SYS, sys_freq,
-                                    video_output_active_mode->hstx_clk_div);
-    }
+    uint32_t sys_freq = clock_get_hz(clk_sys);
+    clock_configure_int_divider(clk_hstx, 0, CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLK_SYS, sys_freq,
+                                video_output_active_mode->hstx_clk_div);
 }
 
 void video_output_update_acr(uint32_t pixel_clock_hz)
@@ -1605,115 +1527,15 @@ void video_output_request_resync(void)
     __dmb();
 }
 
-// ============================================================================
-// PicoGPU Fork: Stop / Start / Set Pixel Format (spec §4.3 items 1, 4)
-// ============================================================================
-
-void video_output_stop(void)
-{
-    // DESIGN NOTE: DMA_IRQ_0 is registered exclusively on Core 1's NVIC via
-    // irq_set_exclusive_handler().  Calling irq_set_enabled(DMA_IRQ_0, false)
-    // from Core 0 only disables it on Core 0's NVIC — it has zero effect on
-    // Core 1's ISR.  The original call here was therefore a no-op.  Instead:
-    //
-    //   1. Set video_output_stopped = true first.  Core 1's ISR can still fire
-    //      once more after this write, but after the ISR returns Core 1 checks
-    //      the flag at the top of while(1) and enters the spin.  The ISR will
-    //      not re-arm DMA after the spin is entered.
-    //
-    //   2. A short busy-wait (~8 µs at 384 MHz) is enough for any in-progress
-    //      ISR to complete and for Core 1 to reach the spin.  Only THEN do we
-    //      abort DMA — at that point Core 1 is not touching DMA state.
-    __dmb();
-    video_output_stopped = true;
-    __dmb();
-
-    // Busy-wait for Core 1 to finish its current ISR and enter the idle spin.
-    // At 480p/60Hz each ISR takes < 1 µs; 3072 cycles @384 MHz = ~8 µs >> 1 ISR.
-    for (volatile uint32_t i = 0; i < 3072; ++i) { __asm volatile("nop"); }
-
-    // Now safe: Core 1 is in its stopped spin, not touching DMA channels.
-    dma_channel_abort(DMACH_PING);
-    dma_channel_abort(DMACH_PONG);
-
-    // Disable HSTX peripheral (clears shift register, flushes FIFO).
-    hstx_ctrl_hw->csr &= ~HSTX_CTRL_CSR_EN_BITS;
-    __asm volatile("nop\nnop\nnop\nnop");
-
-    // Disconnect all HSTX GPIO pins so no TMDS signal reaches the
-    // DVI connector.  The monitor will see no valid TMDS transitions
-    // and display "No Signal" (spec §3.5 UNINITIALIZED).
-    for (int i = PIN_HSTX_CLK; i <= PIN_HSTX_D2 + 1; ++i) {
-        gpio_set_function(i, GPIO_FUNC_NULL);
-    }
-}
-
-
-void video_output_start(void)
-{
-    // Called from Core 0 after video_output_stop().  Core 1 is spinning on
-    // video_output_stopped at this point, so it is safe to touch hardware.
-    //
-    // CRITICAL: Do NOT call irq_set_enabled(DMA_IRQ_0, true) here.
-    // DMA_IRQ_0's handler was registered with irq_set_exclusive_handler() on
-    // Core 1.  Enabling it in Core 0's NVIC causes the first DMA completion
-    // to fire on Core 0 (which has no handler) → HardFault → GPU reboot.
-    // Core 1 re-enables its own IRQ after exiting the stopped spin below.
-
-    // 1. Reconnect HSTX GPIO pins with the correct drive settings.
-    //    Re-applying slew rate and drive strength here ensures they are
-    //    correct even if the pins were reconfigured in between stop/start.
-    for (int i = PIN_HSTX_CLK; i <= PIN_HSTX_D2 + 1; ++i) {
-        gpio_set_function(i, 0); // GPIO_FUNC_HSTX = 0 on RP2350
-        gpio_set_slew_rate(i, GPIO_SLEW_RATE_FAST);
-        gpio_set_drive_strength(i, GPIO_DRIVE_STRENGTH_12MA);
-    }
-
-    // 2. Re-enable HSTX peripheral.
-    hstx_ctrl_hw->csr |= HSTX_CTRL_CSR_EN_BITS;
-
-    // 3. Reset frame state so the DMA/IRQ sequencer starts from the
-    //    beginning of the frame, matching HSTX's freshly-reset state.
-    v_scanline = 0;
-    vactive_cmdlist_posted = false;
-    dma_pong = false;
-
-    // 4. Clear any stale DMA interrupt flags that may have accumulated
-    //    while the IRQ was disabled.
-    dma_hw->ints0 = (1U << DMACH_PING) | (1U << DMACH_PONG);
-
-    // 5. Arm both DMA channels to start from the first blanking line.
-    //    PING starts immediately; PONG is chained and will be loaded
-    //    by the IRQ handler on the second interrupt.
-    dma_channel_hw_t *ch_ping = &dma_hw->ch[DMACH_PING];
-    ch_ping->read_addr = (uintptr_t)vblank_line_vsync_off;
-    ch_ping->transfer_count = 9;
-
-    dma_channel_hw_t *ch_pong = &dma_hw->ch[DMACH_PONG];
-    ch_pong->read_addr = (uintptr_t)vblank_line_vsync_off;
-    ch_pong->transfer_count = 9;
-
-    // 6. Start DMA — HSTX begins serializing. DMA_IRQ_0 will be re-enabled
-    //    by Core 1 after it exits the stopped spin (see core1_run while(1)
-    //    stopped-spin exit). Core 1 owns DMA_IRQ_0 exclusively.
-    dma_channel_start(DMACH_PING);
-
-    // 7. Release Core 1 from its idle spin.
-    __dmb();
-    video_output_stopped = false;
-}
-
 void video_output_set_pixel_format(uint32_t expand_tmds, uint32_t expand_shift)
 {
-    // Only disable/enable the IRQ if it is actually enabled on the calling core,
-    // preventing Core 0 from enabling it and jumping to an unhandled exception vector.
-    bool enabled = irq_is_enabled(DMA_IRQ_0);
-    if (enabled) {
-        irq_set_enabled(DMA_IRQ_0, false);
-    }
-    hstx_ctrl_hw->expand_tmds  = expand_tmds;
-    hstx_ctrl_hw->expand_shift = expand_shift;
-    if (enabled) {
-        irq_set_enabled(DMA_IRQ_0, true);
+    const uint32_t shifts = (expand_shift & HSTX_CTRL_EXPAND_SHIFT_ENC_N_SHIFTS_BITS) >>
+                            HSTX_CTRL_EXPAND_SHIFT_ENC_N_SHIFTS_LSB;
+    pixel_expand_tmds = expand_tmds;
+    pixel_expand_shift = expand_shift;
+    pixels_per_transfer_log2 = shifts == 8U ? 3U : shifts == 4U ? 2U : shifts == 1U ? 0U : 1U;
+    if (hstx_ctrl_hw->csr & HSTX_CTRL_CSR_EN_BITS) {
+        hstx_ctrl_hw->expand_tmds = expand_tmds;
+        hstx_ctrl_hw->expand_shift = expand_shift;
     }
 }

@@ -593,18 +593,9 @@ static inline void __scratch_x("")
 static inline void __scratch_x("") video_output_handle_active_data(dma_channel_hw_t *ch)
 {
     ch->read_addr = (uintptr_t)active_data_ptr;
-    // Calculate shifts dynamically based on current expand_shift register configuration.
-    // Avoid dynamic division since calling __aeabi_uidiv in flash from Scratch RAM causes blockages/deadlocks.
-    uint32_t shifts = (hstx_ctrl_hw->expand_shift & HSTX_CTRL_EXPAND_SHIFT_ENC_N_SHIFTS_BITS) >> HSTX_CTRL_EXPAND_SHIFT_ENC_N_SHIFTS_LSB;
-    uint32_t transfer_cnt = MODE_H_ACTIVE_PIXELS >> 1; // Default to shifts = 2 (16bpp)
-    if (shifts == 4) {
-        transfer_cnt = MODE_H_ACTIVE_PIXELS >> 2; // shifts = 4 (8bpp)
-    } else if (shifts == 8) {
-        transfer_cnt = MODE_H_ACTIVE_PIXELS >> 3; // shifts = 8 (4bpp)
-    } else if (shifts == 1) {
-        transfer_cnt = MODE_H_ACTIVE_PIXELS;     // shifts = 1 (24bpp)
-    }
-    ch->transfer_count = transfer_cnt;
+    // 32-bit mode: words of pre-doubled pixels. Native 16-bit mode: half-word
+    // transfers of native pixels (bus-replicated) -- same transfer count.
+    ch->transfer_count = (MODE_H_ACTIVE_PIXELS * sizeof(uint16_t)) / sizeof(uint32_t);
 }
 
 // ============================================================================
@@ -731,19 +722,10 @@ void video_output_init(uint16_t width, uint16_t height)
     // Configure clk_hstx for the current video mode
     // After set_sys_clock_khz(), clk_hstx needs to be reconfigured
     uint32_t sys_freq = clock_get_hz(clk_sys);
-    uint32_t auxsrc = (clocks_hw->clk[clk_hstx].ctrl & CLOCKS_CLK_HSTX_CTRL_AUXSRC_BITS) >> CLOCKS_CLK_HSTX_CTRL_AUXSRC_LSB;
-    if (auxsrc == CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB) {
-        uint32_t pll_usb_freq = clock_get_hz(clk_hstx);
-        clock_configure(clk_hstx,
-                        0,
-                        CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,
-                        pll_usb_freq,
-                        pll_usb_freq / MODE_HSTX_CLK_DIV);
-    } else {
-        clock_configure_int_divider(clk_hstx,
-                                    0, // No glitchless mux
-                                    CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLK_SYS, sys_freq, MODE_HSTX_CLK_DIV);
-    }
+
+    clock_configure_int_divider(clk_hstx,
+                                0, // No glitchless mux
+                                CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLK_SYS, sys_freq, MODE_HSTX_CLK_DIV);
 
     // Claim DMA channels for HSTX (channels 0 and 1)
     dma_channel_claim(DMACH_PING);
