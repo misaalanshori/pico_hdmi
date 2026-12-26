@@ -548,9 +548,17 @@ static void hstx_resync(void)
     while (dma_channel_is_busy(DMACH_PING))
         tight_loop_contents();
 
-    // 10. Reconnect GPIO — TV sees valid TMDS immediately
-    for (int i = PIN_HSTX_CLK; i <= PIN_HSTX_D2 + 1; ++i)
+    // 10. Reconnect GPIO — TV sees valid TMDS immediately.
+    // IMPORTANT: set slew rate and drive strength here, not just function.
+    // gpio_set_function() resets pad control registers to defaults (4 mA, slow
+    // slew), so we must re-apply the TMDS-required settings every time we
+    // reconnect. Mirrors what video_output_core1_run() and video_output_start()
+    // already do; without this, the TMDS signal is marginal after any resync.
+    for (int i = PIN_HSTX_CLK; i <= PIN_HSTX_D2 + 1; ++i) {
         gpio_set_function(i, 0);
+        gpio_set_slew_rate(i, GPIO_SLEW_RATE_FAST);
+        gpio_set_drive_strength(i, GPIO_DRIVE_STRENGTH_12MA);
+    }
 }
 
 // ============================================================================
@@ -1495,6 +1503,15 @@ void video_output_core1_run(void)
             tight_loop_contents();
             continue;
         }
+        // Re-enable DMA_IRQ_0 on Core 1 now that we've exited the stopped spin.
+        // video_output_start() (called from Core 0) deliberately does NOT call
+        // irq_set_enabled() — Core 1 is the exclusive owner of this IRQ and must
+        // enable it on its own NVIC.  We check whether it's already enabled to
+        // handle the first-boot path (Core 1 enables it once in core1_run) vs
+        // subsequent start/stop cycles (Core 1 re-enables it here each time).
+        if (!irq_is_enabled(DMA_IRQ_0)) {
+            irq_set_enabled(DMA_IRQ_0, true);
+        }
 
         // Check for pending mode switch
         const video_mode_t *new_mode = (const video_mode_t *)pending_mode;
@@ -1594,38 +1611,54 @@ void video_output_request_resync(void)
 
 void video_output_stop(void)
 {
-    // 1. Disable DMA IRQ to prevent the scanline ISR from re-arming DMA
-    //    while we are tearing down the channels.
-    irq_set_enabled(DMA_IRQ_0, false);
+    // DESIGN NOTE: DMA_IRQ_0 is registered exclusively on Core 1's NVIC via
+    // irq_set_exclusive_handler().  Calling irq_set_enabled(DMA_IRQ_0, false)
+    // from Core 0 only disables it on Core 0's NVIC — it has zero effect on
+    // Core 1's ISR.  The original call here was therefore a no-op.  Instead:
+    //
+    //   1. Set video_output_stopped = true first.  Core 1's ISR can still fire
+    //      once more after this write, but after the ISR returns Core 1 checks
+    //      the flag at the top of while(1) and enters the spin.  The ISR will
+    //      not re-arm DMA after the spin is entered.
+    //
+    //   2. A short busy-wait (~8 µs at 384 MHz) is enough for any in-progress
+    //      ISR to complete and for Core 1 to reach the spin.  Only THEN do we
+    //      abort DMA — at that point Core 1 is not touching DMA state.
+    __dmb();
+    video_output_stopped = true;
+    __dmb();
 
-    // 2. Abort both DMA channels.  dma_channel_abort() waits for any
-    //    in-progress transfer to finish (or be cancelled) before returning.
+    // Busy-wait for Core 1 to finish its current ISR and enter the idle spin.
+    // At 480p/60Hz each ISR takes < 1 µs; 3072 cycles @384 MHz = ~8 µs >> 1 ISR.
+    for (volatile uint32_t i = 0; i < 3072; ++i) { __asm volatile("nop"); }
+
+    // Now safe: Core 1 is in its stopped spin, not touching DMA channels.
     dma_channel_abort(DMACH_PING);
     dma_channel_abort(DMACH_PONG);
 
-    // 3. Disable HSTX peripheral (clears shift register, flushes FIFO).
+    // Disable HSTX peripheral (clears shift register, flushes FIFO).
     hstx_ctrl_hw->csr &= ~HSTX_CTRL_CSR_EN_BITS;
     __asm volatile("nop\nnop\nnop\nnop");
 
-    // 4. Disconnect all HSTX GPIO pins so no TMDS signal reaches the
-    //    DVI connector.  GPIO_FUNC_NULL drives the pin low (not Hi-Z,
-    //    but the resistors on the adapter board pull the diff pairs to
-    //    a defined idle state).  The monitor will see no valid TMDS
-    //    transitions and display "No Signal" (spec §3.5 UNINITIALIZED).
+    // Disconnect all HSTX GPIO pins so no TMDS signal reaches the
+    // DVI connector.  The monitor will see no valid TMDS transitions
+    // and display "No Signal" (spec §3.5 UNINITIALIZED).
     for (int i = PIN_HSTX_CLK; i <= PIN_HSTX_D2 + 1; ++i) {
         gpio_set_function(i, GPIO_FUNC_NULL);
     }
-
-    // 5. Signal Core 1 to idle.  Core 1 reads this flag at the top of its
-    //    main loop and spins on tight_loop_contents() until start() clears it.
-    __dmb();
-    video_output_stopped = true;
 }
+
 
 void video_output_start(void)
 {
     // Called from Core 0 after video_output_stop().  Core 1 is spinning on
     // video_output_stopped at this point, so it is safe to touch hardware.
+    //
+    // CRITICAL: Do NOT call irq_set_enabled(DMA_IRQ_0, true) here.
+    // DMA_IRQ_0's handler was registered with irq_set_exclusive_handler() on
+    // Core 1.  Enabling it in Core 0's NVIC causes the first DMA completion
+    // to fire on Core 0 (which has no handler) → HardFault → GPU reboot.
+    // Core 1 re-enables its own IRQ after exiting the stopped spin below.
 
     // 1. Reconnect HSTX GPIO pins with the correct drive settings.
     //    Re-applying slew rate and drive strength here ensures they are
@@ -1660,14 +1693,12 @@ void video_output_start(void)
     ch_pong->read_addr = (uintptr_t)vblank_line_vsync_off;
     ch_pong->transfer_count = 9;
 
-    // 6. Re-enable the DMA IRQ before starting DMA so the handler is
-    //    ready to service the first completion interrupt.
-    irq_set_enabled(DMA_IRQ_0, true);
-
-    // 7. Start DMA — HSTX begins serializing immediately.
+    // 6. Start DMA — HSTX begins serializing. DMA_IRQ_0 will be re-enabled
+    //    by Core 1 after it exits the stopped spin (see core1_run while(1)
+    //    stopped-spin exit). Core 1 owns DMA_IRQ_0 exclusively.
     dma_channel_start(DMACH_PING);
 
-    // 8. Release Core 1 from its idle spin.
+    // 7. Release Core 1 from its idle spin.
     __dmb();
     video_output_stopped = false;
 }
