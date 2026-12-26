@@ -1,6 +1,6 @@
 {
     "name": "pico_hdmi",
-    "version": "0.0.7",
+    "version": "0.1.0",
     "description": "HDMI/DVI video and audio output for Raspberry Pi Pico 2 (RP2350) using the HSTX peripheral.",
     "keywords": [
         "pico2",
