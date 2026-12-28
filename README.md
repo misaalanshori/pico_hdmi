@@ -235,6 +235,17 @@ To manually run the checks on all files:
 pre-commit run --all-files
 ```
 
+## Related Projects
+
+This fork follows upstream [`fliperama86/pico_hdmi`](https://github.com/fliperama86/pico_hdmi) and is used by the PicoGPU ecosystem:
+
+| Repository | Description |
+|---|---|
+| [PicoGPU](https://github.com/misaalanshori/PicoGPU) | RP2350 SPI graphics coprocessor firmware using `pico_hdmi` mode tables and packet encoding |
+| [PicoGPU_Demo](https://github.com/misaalanshori/PicoGPU_Demo) | ESP32-S3 demo exercising all PicoGPU commands in 18 scenes |
+| [PicoGPU_LVGL_Driver](https://github.com/misaalanshori/PicoGPU_LVGL_Driver) | LVGL 9.5 display and draw driver backed by PicoGPU |
+| [PicoGPU_LVGL_Demo](https://github.com/misaalanshori/PicoGPU_LVGL_Demo) | ESP32-S3 LVGL desktop with apps, HDMI sound, web remote, and GPU Lab |
+
 ## License
 
 Unlicense
